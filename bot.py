@@ -1,4 +1,4 @@
-import asyncio, io, os, uuid, traceback, sys, re, copy, time, urllib.request
+import asyncio, io, os, uuid, traceback, sys, re, copy, time, json, urllib.request
 from PIL import Image, ImageDraw, ImageFont
 from telethon import TelegramClient, events, functions, types, Button
 
@@ -7,6 +7,10 @@ API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SESSION_NAME = os.environ.get("SESSION_NAME", "clipthat_bot")
 BOT_USERNAME = 'clipthatbot'
+
+ADMIN_ID = 6947430503
+DB_CHANNEL = -1003982140981
+DB_FILENAME = "db.json"
 
 START_TEXT = (
     "<b>Clip That!</b> turns messages into photos.\n\n"
@@ -32,6 +36,9 @@ NO_REPLY_TEXT = NO_REPLY_HEAD + NO_REPLY_TAIL
 DEBUG = True
 BOT_ID = None
 PENDING = {}
+ADMIN_STATE = {}
+DB_STATE = {"msg_id": None}
+DB_LOCK = asyncio.Lock()
 
 CANVAS_W = 1200
 PADDING = 50
@@ -416,9 +423,15 @@ def make_avatar(src_img, name, uid):
     return img
 
 
-def render_clip_card(name, avatar_img, text, entities, media_img, uid=0):
+def fmt_duration(sec):
+    m, s = divmod(int(sec), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def render_clip_card(name, avatar_img, text, entities, media_img, uid=0, duration=None):
     dbg("RENDER", f"start name={name!r} text_len={len(text or '')} entities={len(entities or [])} "
-                  f"avatar={avatar_img is not None} media={media_img is not None}")
+                  f"avatar={avatar_img is not None} media={media_img is not None} duration={duration}")
     avatar_src = avatar_img if avatar_img is not None else FALLBACK_AVATAR
 
     qfont = load_font(QUOTE_FONT_SIZE)
@@ -450,6 +463,16 @@ def render_clip_card(name, avatar_img, text, entities, media_img, uid=0):
         m = Image.new("L", (att_w, att_h), 0)
         ImageDraw.Draw(m).rounded_rectangle((0, 0, att_w, att_h), radius=r, fill=255)
         att.putalpha(m)
+        if duration is not None:
+            label = fmt_duration(duration)
+            bf = load_font(28)
+            bw = int(bf.getlength(label)) + 24
+            bh = 44
+            x1 = att_w - 14
+            x0 = x1 - bw
+            bd = ImageDraw.Draw(att, "RGBA")
+            bd.rounded_rectangle((x0, 14, x1, 14 + bh), radius=12, fill=(0, 0, 0, 170))
+            bd.text((x0 + 12, 14 + (bh - 28) // 2 - 4), label, font=bf, fill=(255, 255, 255, 255))
 
     content_h = body_h + (4 if body_h else 0) + author_h + (att_h + 15 if att else 0)
     canvas_h = max(600, int(max(content_h, AVATAR_SIZE) + PADDING * 2))
@@ -526,23 +549,49 @@ async def extract_author(client, m):
     return name, avatar, uid
 
 
-async def extract_from_tl_message(client, m):
-    text = getattr(m, "message", "") or ""
-    entities = getattr(m, "entities", None) or []
-    name, avatar, uid = await extract_author(client, m)
-
-    media = None
-    media_obj = getattr(m, "media", None)
-    if isinstance(media_obj, types.MessageMediaPhoto):
+async def get_media(client, m):
+    """Returns (PIL image, duration_seconds_or_None). Photos use the photo; videos use their thumbnail."""
+    media = getattr(m, "media", None)
+    if isinstance(media, types.MessageMediaPhoto):
         try:
-            mb = await client.download_media(media_obj, file=bytes)
+            mb = await client.download_media(media, file=bytes)
             if mb:
-                media = Image.open(io.BytesIO(mb)).convert("RGBA")
                 dbg("MEDIA", "photo downloaded", len(mb), "bytes")
+                return Image.open(io.BytesIO(mb)).convert("RGBA"), None
         except Exception as e:
-            dbg("MEDIA", "download failed:", type(e).__name__, e)
-    dbg("EXTRACT", f"name={name!r} uid={uid} text={text[:80]!r} media={media is not None}")
-    return name, avatar, text, entities, media, uid
+            dbg("MEDIA", "photo download failed:", type(e).__name__, e)
+        return None, None
+    doc = getattr(media, "document", None) if isinstance(media, types.MessageMediaDocument) else None
+    if doc is not None and getattr(m, "video", False):
+        duration = None
+        for a in doc.attributes:
+            if isinstance(a, types.DocumentAttributeVideo):
+                duration = int(a.duration)
+        try:
+            tb = await client.download_media(m, file=bytes, thumb=-1)
+            if tb:
+                dbg("MEDIA", "video first frame downloaded", len(tb), "bytes", "duration", duration)
+                return Image.open(io.BytesIO(tb)).convert("RGBA"), duration
+            dbg("MEDIA", "video has no thumbnail")
+        except Exception as e:
+            dbg("MEDIA", "video thumb failed:", type(e).__name__, e)
+        return None, duration
+    return None, None
+
+
+async def card_for_message(client, m, author_ent=None):
+    if author_ent is not None:
+        name, uid = name_from_entity(author_ent)
+        avatar = await download_avatar(client, author_ent)
+    else:
+        name, avatar, uid = await extract_author(client, m)
+    media, duration = await get_media(client, m)
+    return render_clip_card(name, avatar, m.message or "", m.entities or [], media, uid, duration)
+
+
+async def card_for_fake(client, author_msg, body, body_ents):
+    name, avatar, uid = await extract_author(client, author_msg)
+    return render_clip_card(name, avatar, body, body_ents, None, uid)
 
 
 # ---------- Send ----------
@@ -583,7 +632,6 @@ async def send_guest_text(client, query_id, text, entities=None):
 
 
 async def reply_card(event, buf):
-    """Sends a card as a reply. Caption goes in `message`, formatting in `formatting_entities`."""
     await event.reply(CAPTION_TEXT, file=named_buf(buf.getvalue()),
                       formatting_entities=CAPTION_ENTITIES)
 
@@ -629,7 +677,82 @@ async def resolve_replied_message(client, update, message):
     return None, "unresolved", None
 
 
-# ---------- DM clipping ----------
+# ---------- Channel database (db.json stored in DB_CHANNEL) ----------
+def is_db_msg(m):
+    doc = getattr(m, "document", None)
+    return bool(doc) and any(getattr(a, "file_name", None) == DB_FILENAME for a in doc.attributes)
+
+
+async def db_message(client):
+    if DB_STATE["msg_id"]:
+        try:
+            m = await client.get_messages(DB_CHANNEL, ids=DB_STATE["msg_id"])
+            if m and is_db_msg(m):
+                return m
+        except Exception as e:
+            dbg("DB", "get by id failed:", type(e).__name__, e)
+    async for m in client.iter_messages(DB_CHANNEL, limit=100):
+        if is_db_msg(m):
+            DB_STATE["msg_id"] = m.id
+            return m
+    DB_STATE["msg_id"] = None
+    return None
+
+
+async def load_db(client):
+    m = await db_message(client)
+    if m is None:
+        return None
+    raw = await client.download_media(m, file=bytes)
+    try:
+        ids = json.loads(raw)
+        dbg("DB", f"loaded {len(ids)} users")
+        return ids
+    except Exception as e:
+        dbg("DB", "could not parse db.json:", e)
+        return []
+
+
+async def save_db(client, ids):
+    old = DB_STATE["msg_id"]
+    payload = json.dumps(sorted(set(ids))).encode()
+    sent = await client.send_file(DB_CHANNEL, named_buf(payload, DB_FILENAME), force_document=True)
+    DB_STATE["msg_id"] = sent.id
+    dbg("DB", f"saved {len(set(ids))} users as msg {sent.id}")
+    if old and old != sent.id:
+        try:
+            await client.delete_messages(DB_CHANNEL, [old])
+            dbg("DB", "old db.json deleted", old)
+        except Exception as e:
+            dbg("DB", "delete old failed:", type(e).__name__, e)
+
+
+async def add_user(client, uid):
+    async with DB_LOCK:
+        ids = await load_db(client)
+        if ids is None:
+            dbg("DB", "not initialised; type /init in the channel first")
+            return
+        if uid in ids:
+            return
+        ids.append(uid)
+        await save_db(client, ids)
+
+
+async def all_users(client):
+    async with DB_LOCK:
+        return await load_db(client) or []
+
+
+async def send_clone(client, uid, msg):
+    if msg.media:
+        await client.send_file(uid, msg.media, caption=msg.message or "",
+                               formatting_entities=msg.entities or None)
+    else:
+        await client.send_message(uid, msg.message or "", formatting_entities=msg.entities or None)
+
+
+# ---------- DM helpers ----------
 async def resolve_user_ref(client, ref):
     ref = (ref or "").strip()
     if not ref:
@@ -645,20 +768,6 @@ async def resolve_user_ref(client, ref):
         return None
 
 
-async def clip_from(client, msg, author_ent):
-    name, uid = name_from_entity(author_ent) if author_ent else ("Unknown", 0)
-    avatar = await download_avatar(client, author_ent) if author_ent else None
-    media = None
-    if isinstance(getattr(msg, "media", None), types.MessageMediaPhoto):
-        try:
-            mb = await client.download_media(msg, file=bytes)
-            if mb:
-                media = Image.open(io.BytesIO(mb)).convert("RGBA")
-        except Exception as e:
-            dbg("DM", "media download failed:", type(e).__name__, e)
-    return render_clip_card(name, avatar, msg.message or "", msg.entities or [], media, uid)
-
-
 # ---------- Main ----------
 async def main():
     global BOT_ID
@@ -668,19 +777,68 @@ async def main():
     bot_self = await client.get_me()
     BOT_ID = bot_self.id
     dbg("BOOT", f"online as @{bot_self.username} id={bot_self.id}")
+    found = await db_message(client)
+    dbg("BOOT", "db.json found in channel" if found else "db.json NOT found (type /init in channel)")
+
+    @client.on(events.NewMessage(chats=DB_CHANNEL, pattern=r"^/init"))
+    async def on_init(event):
+        try:
+            await event.delete()
+        except Exception as e:
+            dbg("INIT", "could not delete /init:", type(e).__name__, e)
+        async with DB_LOCK:
+            if await db_message(client):
+                dbg("INIT", "already initialised, skipping")
+                return
+            await save_db(client, [])
+            dbg("INIT", "database created")
 
     @client.on(events.NewMessage(incoming=True, pattern=r"^/start"))
     async def on_start(event):
         if not event.is_private:
             return
         dbg("DM", f"/start from={event.sender_id}")
+        if event.sender_id != ADMIN_ID:
+            await add_user(client, event.sender_id)
         await event.reply(START_TEXT, parse_mode="html",
                           buttons=[Button.inline("Example", b"example")])
 
     @client.on(events.NewMessage(incoming=True, pattern=r"^/cancel"))
     async def on_cancel(event):
-        if event.is_private and PENDING.pop(event.chat_id, None) is not None:
+        if not event.is_private:
+            return
+        cancelled = False
+        if PENDING.pop(event.chat_id, None) is not None:
+            cancelled = True
+        if event.sender_id == ADMIN_ID and ADMIN_STATE.pop(ADMIN_ID, None) is not None:
+            cancelled = True
+        if cancelled:
             await event.reply("Cancelled.")
+
+    @client.on(events.NewMessage(incoming=True, pattern=r"^/post",
+                                 func=lambda e: e.is_private and e.sender_id == ADMIN_ID))
+    async def on_post(event):
+        dbg("POST", "panel opened")
+        await event.reply("Post panel", buttons=[
+            [Button.inline("Send message to all users", b"post_all")],
+            [Button.inline("Send to specific user by ID", b"post_one")],
+        ])
+
+    @client.on(events.CallbackQuery(data=b"post_all"))
+    async def on_post_all(event):
+        if event.sender_id != ADMIN_ID:
+            return
+        ADMIN_STATE[ADMIN_ID] = ("all",)
+        await event.answer()
+        await event.respond("Send the message to broadcast to all users. /cancel to stop.")
+
+    @client.on(events.CallbackQuery(data=b"post_one"))
+    async def on_post_one(event):
+        if event.sender_id != ADMIN_ID:
+            return
+        ADMIN_STATE[ADMIN_ID] = ("ask_id",)
+        await event.answer()
+        await event.respond("Send the user's numeric ID or @username. /cancel to stop.")
 
     @client.on(events.CallbackQuery(data=b"example"))
     async def on_example(event):
@@ -703,6 +861,43 @@ async def main():
         chat = event.chat_id
         msg = event.message
         dbg("DM", f"from={chat} text={(msg.message or '')[:60]!r} fwd={msg.fwd_from is not None} pending={chat in PENDING}")
+
+        if event.sender_id == ADMIN_ID and ADMIN_STATE.get(ADMIN_ID):
+            st = ADMIN_STATE[ADMIN_ID]
+            try:
+                if st[0] == "all":
+                    ADMIN_STATE.pop(ADMIN_ID, None)
+                    users = await all_users(client)
+                    ok = fail = 0
+                    for uid in users:
+                        try:
+                            await send_clone(client, uid, msg)
+                            ok += 1
+                        except Exception as e:
+                            fail += 1
+                            dbg("POST", f"send to {uid} failed: {type(e).__name__}: {e}")
+                        await asyncio.sleep(0.05)
+                    await event.reply(f"Sent to {ok} users. Failed: {fail}.")
+                elif st[0] == "ask_id":
+                    ent = await resolve_user_ref(client, event.raw_text or "")
+                    if ent is None:
+                        await event.reply("I couldn't find that user. Send a numeric ID or @username, or /cancel.")
+                        return
+                    ADMIN_STATE[ADMIN_ID] = ("msg", ent.id)
+                    await event.reply("Now send the message for that user.")
+                elif st[0] == "msg":
+                    ADMIN_STATE.pop(ADMIN_ID, None)
+                    await send_clone(client, st[1], msg)
+                    await event.reply("Sent.")
+            except Exception as e:
+                dbg("POST", f"EXCEPTION {type(e).__name__}: {e}")
+                traceback.print_exc()
+                await event.reply(f"Failed: {e}")
+            return
+
+        if event.sender_id != ADMIN_ID:
+            await add_user(client, event.sender_id)
+
         try:
             if chat in PENDING:
                 ent = await resolve_user_ref(client, event.raw_text or "")
@@ -710,7 +905,7 @@ async def main():
                     await event.reply("I couldn't find that user. Send a @username or numeric ID, or /cancel.")
                     return
                 job = PENDING.pop(chat)
-                buf = await clip_from(client, job, ent)
+                buf = render_clip_card(*await author_and_card(client, job, ent))
                 await reply_card(event, buf)
                 dbg("DM", "DONE from pending")
                 return
@@ -728,7 +923,7 @@ async def main():
                     await event.reply("I can't see who sent this forwarded message. "
                                       "Send me their @username or numeric ID. (/cancel to stop)")
                     return
-                buf = await clip_from(client, msg, ent)
+                buf = await card_for_message(client, msg, ent)
                 await reply_card(event, buf)
                 dbg("DM", "DONE forwarded")
                 return
@@ -741,7 +936,7 @@ async def main():
                 avatar = await download_avatar(client, sender)
                 buf = render_clip_card(name, avatar, body, body_ents, None, uid)
             else:
-                buf = await clip_from(client, msg, sender)
+                buf = await card_for_message(client, msg, sender)
             await reply_card(event, buf)
             dbg("DM", "DONE own text")
         except Exception as e:
@@ -769,16 +964,11 @@ async def main():
                 fake = parse_fake(getattr(message, "message", "") or "",
                                   getattr(message, "entities", None))
                 if fake:
-                    body, body_ents = fake
-                    name, avatar, uid = await extract_author(client, msg)
-                    buf = render_clip_card(name, avatar, body, body_ents, None, uid)
-                    await send_guest_photo(client, qid, buf.getvalue())
-                    dbg("GUEST", "DONE fake quote sent")
-                    return
-                name, avatar, text, ents, media, uid = await extract_from_tl_message(client, msg)
-                buf = render_clip_card(name, avatar, text, ents, media, uid)
+                    buf = await card_for_fake(client, msg, *fake)
+                else:
+                    buf = await card_for_message(client, msg)
                 await send_guest_photo(client, qid, buf.getvalue())
-                dbg("GUEST", "DONE photo sent")
+                dbg("GUEST", "DONE sent")
                 return
 
             if quote_text:
@@ -799,7 +989,7 @@ async def main():
             except Exception as e2:
                 dbg("GUEST", "could not send error text:", e2)
 
-    @client.on(events.NewMessage(incoming=True, func=lambda e: not e.is_private))
+    @client.on(events.NewMessage(incoming=True, func=lambda e: not e.is_private and e.chat_id != DB_CHANNEL))
     async def on_group(event):
         if event.out or not bot_self.username:
             return
@@ -820,12 +1010,9 @@ async def main():
         try:
             fake = parse_fake(event.message.message or "", event.message.entities)
             if fake:
-                body, body_ents = fake
-                name, avatar, uid = await extract_author(client, replied)
-                buf = render_clip_card(name, avatar, body, body_ents, None, uid)
+                buf = await card_for_fake(client, replied, *fake)
             else:
-                name, avatar, msg_text, ents, media, uid = await extract_from_tl_message(client, replied)
-                buf = render_clip_card(name, avatar, msg_text, ents, media, uid)
+                buf = await card_for_message(client, replied)
             await reply_card(event, buf)
             dbg("GROUP", "DONE")
         except Exception as e:
@@ -834,6 +1021,14 @@ async def main():
 
     dbg("BOOT", "ready")
     await client.run_until_disconnected()
+
+
+async def author_and_card(client, msg, ent):
+    """Helper used by the pending-username flow: card for msg using a looked-up author."""
+    name, uid = name_from_entity(ent)
+    avatar = await download_avatar(client, ent)
+    media, duration = await get_media(client, msg)
+    return name, avatar, msg.message or "", msg.entities or [], media, uid, duration
 
 
 if __name__ == "__main__":
