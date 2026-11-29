@@ -16,7 +16,8 @@ START_TEXT = (
     "<b>Fake quote:</b> reply to any user with:\n"
     "<code>@clipthatbot f\nYour text\nBottom line</code>\n"
     "The first line is the text, the second is the bottom line.\n\n"
-    "<i>Created by @r_FFR_r</i>"
+    "<i>Created by @r_FFR_r</i>",
+    "<b>Bot hosted at infrlo.com, and may go down.</b>"
 )
 
 CAPTION_TEXT = "Created using @clipthatbot"
