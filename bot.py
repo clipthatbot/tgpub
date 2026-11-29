@@ -1,0 +1,755 @@
+import asyncio, io, os, uuid, traceback, sys, re, copy, time, urllib.request
+from PIL import Image, ImageDraw, ImageFont
+from telethon import TelegramClient, events, functions, types, Button
+
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+SESSION_NAME = os.environ.get("SESSION_NAME", "clipthat_bot")
+BOT_USERNAME = 'clipthatbot'
+
+START_TEXT = (
+    "<b>Clip That!</b> turns messages into photos.\n\n"
+    "<b>Clip a message:</b> reply to the message with <code>@clipthatbot</code>.\n\n"
+    "<b>Fake quote:</b> reply to any user with:\n"
+    "<code>@clipthatbot f\nYour text\nBottom line</code>\n"
+    "The first line is the text, the second is the bottom line.\n\n"
+    "<i>Created by @r_FFR_r</i>"
+)
+
+CAPTION_TEXT = "Created using @clipthatbot"
+CAPTION_ENTITIES = [
+    types.MessageEntityItalic(offset=0, length=len(CAPTION_TEXT)),
+    types.MessageEntityMention(offset=CAPTION_TEXT.index("@"), length=len("@clipthatbot")),
+]
+
+NO_REPLY_HEAD = "You should reply bro\n\n"
+NO_REPLY_TAIL = "To remove message, simply delete the message you sended"
+NO_REPLY_TEXT = NO_REPLY_HEAD + NO_REPLY_TAIL
+
+DEBUG = True
+BOT_ID = None
+
+CANVAS_W = 1200
+PADDING = 50
+AVATAR_SIZE = 400
+QUOTE_FONT_SIZE = 40
+AUTHOR_FONT_SIZE = 32
+LINE_SPACING = 0
+DIMMING = 76
+AUTHOR_PREFIX = "— "
+TEXT_COLOR = (255, 255, 255)
+UNKNOWN_BG = (28, 28, 32)
+LINK_COLOR = (80, 220, 255)
+CODE_COLOR = (229, 192, 123)
+PRE_COLOR = (171, 178, 191)
+PRE_BG = (40, 44, 52, 255)
+QUOTE_BG = (255, 255, 255, 30)
+QUOTE_STRIPE = (255, 255, 255, 255)
+SPOIL_BG = (120, 120, 120, 51)
+FALLBACK_AVATAR_USERNAME = "NekogramAPKs"
+PROFILE_COLORS = [(255, 81, 106), (255, 136, 94), (142, 133, 238),
+                  (83, 237, 151), (40, 201, 183), (84, 156, 252), (255, 124, 168)]
+FONT_URL = "https://github.com/source-foundry/Hack/raw/master/build/ttf/Hack-Bold.ttf"
+FONT_CACHE = os.path.join(os.getcwd(), "quotify_hack_bold.ttf")
+FALLBACK_CACHE = os.path.join(os.getcwd(), "quotify_fallback_avatar.jpg")
+UA = {"User-Agent": "Mozilla/5.0"}
+
+ENT_STYLE = {
+    "MessageEntityBold": "b",
+    "MessageEntityItalic": "i",
+    "MessageEntityUnderline": "u",
+    "MessageEntityStrike": "s",
+    "MessageEntitySpoiler": "sp",
+    "MessageEntityCode": "code",
+    "MessageEntityPre": "pre",
+    "MessageEntityTextUrl": "link",
+    "MessageEntityUrl": "link",
+    "MessageEntityMention": "link",
+    "MessageEntityMentionName": "link",
+    "MessageEntityHashtag": "link",
+    "MessageEntityBotCommand": "link",
+    "MessageEntityEmail": "link",
+    "MessageEntityPhone": "link",
+    "MessageEntityFormattedDate": "link",
+    "MessageEntityBlockquote": "quote",
+}
+
+
+def dbg(tag, *parts):
+    if DEBUG:
+        print(f"[DBG {tag}] " + " ".join(str(p) for p in parts), flush=True)
+
+
+def utf16len(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def named_buf(data, name="clip.jpg"):
+    b = io.BytesIO(data)
+    b.name = name
+    return b
+
+
+# ---------- Font ----------
+def ensure_font():
+    if os.path.exists(FONT_CACHE) and os.path.getsize(FONT_CACHE) > 1000:
+        dbg("FONT", "cached", FONT_CACHE)
+        return FONT_CACHE
+    try:
+        data = urllib.request.urlopen(FONT_URL, timeout=20).read()
+        if len(data) > 1000 and data[:4] in (b"\x00\x01\x00\x00", b"OTTO", b"ttcf"):
+            with open(FONT_CACHE, "wb") as f:
+                f.write(data)
+            dbg("FONT", "downloaded", len(data), "bytes")
+            return FONT_CACHE
+        dbg("FONT", "download was not a font file")
+    except Exception as e:
+        dbg("FONT", "download failed:", type(e).__name__, e)
+    for c in ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+              "C:\\Windows\\Fonts\\arialbd.ttf"]:
+        if os.path.exists(c):
+            dbg("FONT", "using system font", c)
+            return c
+    dbg("FONT", "NO FONT. Text will be tiny.")
+    return None
+
+
+FONT_PATH = ensure_font()
+
+
+def load_font(size):
+    try:
+        return ImageFont.truetype(FONT_PATH, size) if FONT_PATH else ImageFont.load_default(size=size)
+    except Exception:
+        return ImageFont.load_default()
+
+
+# ---------- Fallback avatar ----------
+def fetch_fallback_avatar():
+    if os.path.exists(FALLBACK_CACHE) and os.path.getsize(FALLBACK_CACHE) > 1000:
+        dbg("FALLBACK", "cached")
+        return Image.open(FALLBACK_CACHE).convert("RGBA")
+    try:
+        html = urllib.request.urlopen(
+            urllib.request.Request(f"https://t.me/{FALLBACK_AVATAR_USERNAME}", headers=UA),
+            timeout=10).read().decode("utf-8", "ignore")
+        m = re.search(r'<meta property="og:image" content="([^"]+)"', html)
+        if not m:
+            dbg("FALLBACK", "no og:image on t.me page")
+            return None
+        data = urllib.request.urlopen(
+            urllib.request.Request(m.group(1).replace("&amp;", "&"), headers=UA), timeout=10).read()
+        img = Image.open(io.BytesIO(data)).convert("RGBA")
+        img.convert("RGB").save(FALLBACK_CACHE, "JPEG", quality=95)
+        dbg("FALLBACK", "downloaded", len(data), "bytes")
+        return img
+    except Exception as e:
+        dbg("FALLBACK", "download failed:", type(e).__name__, e)
+        return None
+
+
+FALLBACK_AVATAR = fetch_fallback_avatar()
+
+
+# ---------- Example message ----------
+SAMPLE_TEXT = "Spoiler Bold Italic Mono Strikethrough Underline Link @r_FFR_r Date\nquote"
+
+
+def build_sample_entities():
+    def span(word):
+        idx = SAMPLE_TEXT.index(word)
+        return utf16len(SAMPLE_TEXT[:idx]), utf16len(word)
+    ents = []
+    o, l = span("Spoiler");       ents.append(types.MessageEntitySpoiler(o, l))
+    o, l = span("Bold");          ents.append(types.MessageEntityBold(o, l))
+    o, l = span("Italic");        ents.append(types.MessageEntityItalic(o, l))
+    o, l = span("Mono");          ents.append(types.MessageEntityCode(o, l))
+    o, l = span("Strikethrough"); ents.append(types.MessageEntityStrike(o, l))
+    o, l = span("Underline");     ents.append(types.MessageEntityUnderline(o, l))
+    o, l = span("Link");          ents.append(types.MessageEntityTextUrl(o, l, url="https://t.me/r_FFR_r"))
+    o, l = span("@r_FFR_r");      ents.append(types.MessageEntityMention(o, l))
+    o, l = span("Date");          ents.append(types.MessageEntityFormattedDate(o, l, date=int(time.time())))
+    o, l = span("quote");         ents.append(types.MessageEntityBlockquote(o, l))
+    return ents
+
+
+# ---------- Fake quote parsing ----------
+FAKE_RE = re.compile(rf"\s*@{BOT_USERNAME}[ \t]+f[ \t]*\n(.*)", re.S | re.I)
+
+
+def parse_fake(text, entities):
+    m = FAKE_RE.match(text or "")
+    if not m:
+        return None
+    body = m.group(1).rstrip()
+    prefix = utf16len(text[:m.start(1)])
+    body_len = utf16len(body)
+    ents = []
+    for e in entities or []:
+        if e.offset < prefix:
+            continue
+        ne = copy.copy(e)
+        ne.offset = e.offset - prefix
+        if ne.offset + ne.length <= body_len:
+            ents.append(ne)
+    dbg("FAKE", f"parsed body={body!r} entities={len(ents)}")
+    return body, ents
+
+
+# ---------- Telegram formatting ----------
+def styled_chars(text, entities):
+    n = utf16len(text)
+    flags = [set() for _ in range(n + 1)]
+    for e in entities or []:
+        kind = ENT_STYLE.get(type(e).__name__)
+        if not kind:
+            continue
+        for i in range(e.offset, min(e.offset + e.length, n)):
+            flags[i].add(kind)
+            if kind == "pre":
+                flags[i].add("code")
+    out, pos = [], 0
+    for ch in text:
+        out.append((ch, set(flags[pos]) if pos < n else set()))
+        pos += 2 if ord(ch) > 0xFFFF else 1
+    return out
+
+
+def wrap_chars(par, font, width):
+    if not par:
+        return [[]]
+    tokens = []
+    for ch, fl in par:
+        if ch == " ":
+            tokens.append([(ch, fl)])
+        elif tokens and tokens[-1][0][0] != " ":
+            tokens[-1].append((ch, fl))
+        else:
+            tokens.append([(ch, fl)])
+
+    def tw(tok):
+        return font.getlength("".join(c for c, _ in tok))
+
+    out, cur, cw = [], [], 0
+    for tok in tokens:
+        t = tw(tok)
+        if t > width and tok[0][0] != " ":
+            for item in tok:
+                c = font.getlength(item[0])
+                if cw + c > width and cur:
+                    out.append(cur)
+                    cur, cw = [], 0
+                cur.append(item)
+                cw += c
+            continue
+        if cw + t > width and cur:
+            out.append(cur)
+            cur, cw = [], 0
+            if tok[0][0] == " ":
+                continue
+        if tok[0][0] == " " and not cur:
+            continue
+        cur += tok
+        cw += t
+    if cur or not out:
+        out.append(cur)
+    cleaned = []
+    for line in out:
+        line = list(line)
+        while line and line[-1][0] == " ":
+            line.pop()
+        cleaned.append(line)
+    return cleaned
+
+
+def layout_message(text, entities, font, max_w, line_h):
+    paras = [[]]
+    for ch, fl in styled_chars(text, entities):
+        if ch == "\n":
+            paras.append([])
+        else:
+            paras[-1].append((ch, fl))
+    pad = int(line_h * 0.8)
+    lines = []
+    for par in paras:
+        block = None
+        for _, fl in par:
+            if "quote" in fl:
+                block = "quote"
+                break
+            if "pre" in fl:
+                block = "pre"
+                break
+        w = max_w - (pad if block else 0)
+        for seg in wrap_chars(par, font, w):
+            lines.append((seg, block))
+    return lines
+
+
+def line_height(font):
+    d = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    bb = d.textbbox((0, 0), "My", font=font)
+    return bb[3] - bb[1]
+
+
+def block_height(lines, line_h):
+    n = len(lines)
+    return n * line_h + max(0, n - 1) * LINE_SPACING
+
+
+def fill_box(canvas, x0, y0, x1, y1, rgba):
+    x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
+    if x1 <= x0 or y1 <= y0:
+        return
+    canvas.alpha_composite(Image.new("RGBA", (x1 - x0, y1 - y0), rgba), dest=(x0, y0))
+
+
+def draw_italic(canvas, x, y, text, font, color, line_h):
+    w = int(font.getlength(text)) + 12
+    h = int(line_h) + 12
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(layer).text((6, 6), text, font=font, fill=color)
+    sk = 0.2
+    layer = layer.transform((w, h), Image.AFFINE, (1, sk, -sk * h / 2, 0, 1, 0), resample=Image.BICUBIC)
+    canvas.alpha_composite(layer, dest=(max(0, int(x) - 6), max(0, int(y) - 6)))
+
+
+def draw_line(canvas, x, y, chars, font, line_h, base):
+    runs = []
+    for ch, fl in chars:
+        if runs and runs[-1][1] == fl:
+            runs[-1][0] += ch
+        else:
+            runs.append([ch, fl])
+    cx = x
+    for text, fl in runs:
+        w = font.getlength(text)
+        if "link" in fl:
+            color = LINK_COLOR
+        elif "pre" in fl:
+            color = PRE_COLOR
+        elif "code" in fl:
+            color = CODE_COLOR
+        else:
+            color = base
+        if "i" in fl:
+            draw_italic(canvas, cx, y, text, font, color, line_h)
+        else:
+            d = ImageDraw.Draw(canvas, "RGBA")
+            d.text((cx, y), text, font=font, fill=color)
+            if "b" in fl:
+                d.text((cx + 1, y), text, font=font, fill=color)
+        if "sp" in fl:
+            fill_box(canvas, cx, y, cx + w, y + line_h, SPOIL_BG)
+        d = ImageDraw.Draw(canvas, "RGBA")
+        if "s" in fl:
+            yy = y + line_h * 0.55
+            d.line((cx, yy, cx + w, yy), fill=color, width=3)
+        if "u" in fl:
+            yy = y + line_h + 2
+            d.line((cx, yy, cx + w, yy), fill=color, width=3)
+        cx += w
+
+
+def draw_message(canvas, x, y, lines, font, line_h, base):
+    pad = int(line_h * 0.8)
+    n = len(lines)
+    step = line_h + LINE_SPACING
+    i = 0
+    while i < n:
+        kind = lines[i][1]
+        j = i
+        while j < n and lines[j][1] == kind:
+            j += 1
+        if kind:
+            top = y + i * step - 6
+            bot = y + (j - 1) * step + line_h + 6
+            maxw = max(font.getlength("".join(c for c, _ in lines[k][0])) for k in range(i, j))
+            right = x + pad + maxw + pad // 2
+            if kind == "quote":
+                sw = max(4, int(QUOTE_FONT_SIZE * 0.15))
+                fill_box(canvas, x, top, x + sw, bot, QUOTE_STRIPE)
+                fill_box(canvas, x + sw, top, right, bot, QUOTE_BG)
+            else:
+                fill_box(canvas, x, top, right, bot, PRE_BG)
+        i = j
+    for idx, (chars, kind) in enumerate(lines):
+        lx = x + (pad if kind else 0)
+        draw_line(canvas, lx, y + idx * step, chars, font, line_h, base)
+    return block_height(lines, line_h)
+
+
+def author_color(uid):
+    return PROFILE_COLORS[abs(uid) % 7] if uid else (180, 180, 180)
+
+
+# ---------- Card ----------
+def crop_center(img, w, h):
+    sw, sh = img.size
+    sc = max(w / sw, h / sh)
+    nw, nh = int(sw * sc) + 1, int(sh * sc) + 1
+    img = img.resize((nw, nh), Image.LANCZOS)
+    l, t = (nw - w) // 2, (nh - h) // 2
+    return img.crop((l, t, l + w, t + h))
+
+
+def round_mask(w, h, pct):
+    mask = Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(mask)
+    if pct >= 100:
+        d.ellipse((0, 0, w, h), fill=255)
+    elif pct <= 0:
+        d.rectangle((0, 0, w, h), fill=255)
+    else:
+        d.rounded_rectangle((0, 0, w, h), radius=int(pct / 100 * min(w, h) / 2), fill=255)
+    return mask
+
+
+def make_avatar(src_img, name, uid):
+    if src_img is not None:
+        img = src_img.convert("RGBA").resize((AVATAR_SIZE, AVATAR_SIZE), Image.LANCZOS)
+    else:
+        base = PROFILE_COLORS[abs(uid) % 7] + (255,)
+        img = Image.new("RGBA", (AVATAR_SIZE, AVATAR_SIZE), base)
+        d = ImageDraw.Draw(img)
+        font = load_font(int(AVATAR_SIZE * 0.4))
+        letter = (name.strip()[:1] or "?").upper()
+        bb = d.textbbox((0, 0), letter, font=font)
+        w, h = bb[2] - bb[0], bb[3] - bb[1]
+        d.text(((AVATAR_SIZE - w) // 2 - bb[0], (AVATAR_SIZE - h) // 2 - bb[1]),
+               letter, font=font, fill=(255, 255, 255, 255))
+    img.putalpha(round_mask(AVATAR_SIZE, AVATAR_SIZE, 100))
+    return img
+
+
+def render_clip_card(name, avatar_img, text, entities, media_img, uid=0):
+    dbg("RENDER", f"start name={name!r} text_len={len(text or '')} entities={len(entities or [])} "
+                  f"avatar={avatar_img is not None} media={media_img is not None}")
+    avatar_src = avatar_img if avatar_img is not None else FALLBACK_AVATAR
+
+    qfont = load_font(QUOTE_FONT_SIZE)
+    afont = load_font(AUTHOR_FONT_SIZE)
+    qlh = line_height(qfont)
+    alh = line_height(afont)
+    text_max = CANVAS_W - PADDING * 2 - (AVATAR_SIZE + PADDING)
+
+    if text:
+        body = layout_message(text, entities, qfont, text_max, qlh)
+    elif media_img is None:
+        body = layout_message("(no text)", None, qfont, text_max, qlh)
+    else:
+        body = []
+    body_h = block_height(body, qlh)
+
+    author = layout_message(AUTHOR_PREFIX + name, None, afont, text_max, alh)
+    author_h = block_height(author, alh)
+
+    att, att_h = None, 0
+    if media_img is not None:
+        att_w = text_max
+        att_h = int(media_img.size[1] * att_w / media_img.size[0])
+        if att_h > 1200:
+            att_w = int(att_w * 1200 / att_h)
+            att_h = 1200
+        att = media_img.convert("RGBA").resize((att_w, att_h), Image.LANCZOS)
+        r = int(min(att_w, att_h) * 0.03)
+        m = Image.new("L", (att_w, att_h), 0)
+        ImageDraw.Draw(m).rounded_rectangle((0, 0, att_w, att_h), radius=r, fill=255)
+        att.putalpha(m)
+
+    content_h = body_h + (4 if body_h else 0) + author_h + (att_h + 15 if att else 0)
+    canvas_h = max(600, int(max(content_h, AVATAR_SIZE) + PADDING * 2))
+
+    if avatar_src is not None:
+        bg = crop_center(avatar_src.convert("RGB"), CANVAS_W, canvas_h)
+    else:
+        bg = Image.new("RGB", (CANVAS_W, canvas_h), UNKNOWN_BG)
+    alpha = int(DIMMING / 100 * 255)
+    canvas = Image.alpha_composite(
+        bg.convert("RGBA"), Image.new("RGBA", (CANVAS_W, canvas_h), (0, 0, 0, alpha)))
+
+    ava = make_avatar(avatar_src, name, uid)
+    canvas.paste(ava, (PADDING, (canvas_h - AVATAR_SIZE) // 2), ava)
+    text_x = PADDING + AVATAR_SIZE + PADDING
+
+    cy = (canvas_h - content_h) // 2
+    if att:
+        canvas.alpha_composite(att, dest=(text_x, cy))
+        cy += att_h + 15
+    if body:
+        draw_message(canvas, text_x, cy, body, qfont, qlh, TEXT_COLOR)
+        cy += body_h + 4
+    draw_message(canvas, text_x, cy, author, afont, alh, author_color(uid))
+
+    out = canvas.convert("RGB")
+    if out.height > 2000:
+        sc = 2000 / out.height
+        out = out.resize((int(out.width * sc), 2000), Image.LANCZOS)
+    buf = io.BytesIO()
+    out.save(buf, format="JPEG", quality=95)
+    buf.seek(0)
+    dbg("RENDER", f"done {out.size} bytes={buf.getbuffer().nbytes}")
+    return buf
+
+
+# ---------- Data extraction ----------
+async def download_avatar(client, entity):
+    try:
+        pb = await client.download_profile_photo(entity, file=bytes)
+        if pb:
+            dbg("AVATAR", "downloaded", len(pb), "bytes")
+            return Image.open(io.BytesIO(pb)).convert("RGBA")
+        dbg("AVATAR", "no profile photo")
+    except Exception as e:
+        dbg("AVATAR", "download failed:", type(e).__name__, e)
+    return None
+
+
+def name_from_entity(ent):
+    fn = getattr(ent, "first_name", "") or ""
+    ln = getattr(ent, "last_name", "") or ""
+    title = getattr(ent, "title", "") or getattr(ent, "username", "") or ""
+    return f"{fn} {ln}".strip() or title or "Unknown", getattr(ent, "id", 0) or 0
+
+
+def is_from_bot(m):
+    fid = getattr(m, "from_id", None)
+    return BOT_ID is not None and getattr(fid, "user_id", None) == BOT_ID
+
+
+async def extract_author(client, m):
+    uid, name, avatar = 0, "Unknown", None
+    from_id = getattr(m, "from_id", None)
+    if from_id is not None:
+        try:
+            ent = await client.get_entity(from_id)
+            name, uid = name_from_entity(ent)
+            avatar = await download_avatar(client, ent)
+        except Exception as e:
+            dbg("SENDER", "get_entity failed:", type(e).__name__, e)
+    else:
+        dbg("SENDER", "message has no from_id")
+    return name, avatar, uid
+
+
+async def extract_from_tl_message(client, m):
+    text = getattr(m, "message", "") or ""
+    entities = getattr(m, "entities", None) or []
+    name, avatar, uid = await extract_author(client, m)
+
+    media = None
+    media_obj = getattr(m, "media", None)
+    if isinstance(media_obj, types.MessageMediaPhoto):
+        try:
+            mb = await client.download_media(media_obj, file=bytes)
+            if mb:
+                media = Image.open(io.BytesIO(mb)).convert("RGBA")
+                dbg("MEDIA", "photo downloaded", len(mb), "bytes")
+        except Exception as e:
+            dbg("MEDIA", "download failed:", type(e).__name__, e)
+    dbg("EXTRACT", f"name={name!r} uid={uid} text={text[:80]!r} media={media is not None}")
+    return name, avatar, text, entities, media, uid
+
+
+# ---------- Send ----------
+async def upload_photo(client, img_bytes, filename="clip.jpg"):
+    uploaded = await client.upload_file(io.BytesIO(img_bytes), file_name=filename)
+    dbg("UPLOAD", "file uploaded, id:", getattr(uploaded, "id", None))
+    media_resp = await client(functions.messages.UploadMediaRequest(
+        peer=types.InputPeerSelf(),
+        media=types.InputMediaUploadedPhoto(file=uploaded),
+    ))
+    photo = getattr(media_resp, "photo", None)
+    if photo is None:
+        raise RuntimeError("UploadMediaRequest returned no photo")
+    dbg("UPLOAD", "photo id:", photo.id)
+    return types.InputPhoto(id=photo.id, access_hash=photo.access_hash,
+                            file_reference=photo.file_reference)
+
+
+async def send_guest_photo(client, query_id, img_bytes):
+    input_photo = await upload_photo(client, img_bytes)
+    result = types.InputBotInlineResultPhoto(
+        id=uuid.uuid4().hex[:16], type="photo", photo=input_photo,
+        send_message=types.InputBotInlineMessageMediaAuto(
+            message=CAPTION_TEXT, entities=CAPTION_ENTITIES, reply_markup=None),
+    )
+    dbg("SEND", "guest photo qid=", query_id)
+    await client(functions.messages.SetBotGuestChatResultRequest(query_id=query_id, result=result))
+    dbg("SEND", "guest photo OK")
+
+
+async def send_guest_text(client, query_id, text, entities=None):
+    result = types.InputBotInlineResult(
+        id=uuid.uuid4().hex[:16], type="article", title=text[:32],
+        send_message=types.InputBotInlineMessageText(message=text, entities=entities or []),
+    )
+    dbg("SEND", "guest text qid=", query_id, "text=", text)
+    await client(functions.messages.SetBotGuestChatResultRequest(query_id=query_id, result=result))
+
+
+def no_reply_entities():
+    return [types.MessageEntityItalic(offset=utf16len(NO_REPLY_HEAD), length=utf16len(NO_REPLY_TAIL))]
+
+
+# ---------- Reply resolution ----------
+async def resolve_replied_message(client, update, message):
+    reply_hdr = getattr(message, "reply_to", None)
+    if reply_hdr is None:
+        dbg("RESOLVE", "no reply header on message (not a reply)")
+        return None, "no_reply_header", None
+
+    reply_id = getattr(reply_hdr, "reply_to_msg_id", None)
+    quote_text = getattr(reply_hdr, "quote_text", None)
+    dbg("RESOLVE", f"reply_to_msg_id={reply_id} quote_text={quote_text!r}")
+
+    refs = getattr(update, "reference_messages", None) or []
+    for m in refs:
+        if getattr(m, "id", None) == reply_id and not isinstance(m, types.MessageEmpty):
+            dbg("RESOLVE", "FOUND in update.reference_messages")
+            return m, "update.reference_messages", quote_text
+
+    if reply_id:
+        try:
+            got = await client.get_messages(message.peer_id, ids=reply_id)
+            if got and not isinstance(got, list):
+                return got, "get_messages", quote_text
+        except Exception as e:
+            dbg("RESOLVE", f"get_messages failed: {type(e).__name__}: {e}")
+        try:
+            res = await client(functions.messages.GetMessagesRequest(id=[reply_id]))
+            for m in getattr(res, "messages", []) or []:
+                if getattr(m, "id", None) == reply_id and not isinstance(m, types.MessageEmpty):
+                    return m, "raw_GetMessages", quote_text
+        except Exception as e:
+            dbg("RESOLVE", f"raw GetMessages failed: {type(e).__name__}: {e}")
+
+    if quote_text:
+        return None, "quote_text_only", quote_text
+    return None, "unresolved", None
+
+
+# ---------- Main ----------
+async def main():
+    global BOT_ID
+    dbg("BOOT", "python", sys.version.split()[0], "telethon", __import__("telethon").__version__)
+    client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
+    await client.start(bot_token=BOT_TOKEN)
+    bot_self = await client.get_me()
+    BOT_ID = bot_self.id
+    dbg("BOOT", f"online as @{bot_self.username} id={bot_self.id}")
+
+    @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
+    async def on_start(event):
+        dbg("DM", f"from={event.sender_id} text={event.raw_text!r}")
+        if (event.raw_text or "").startswith("/start"):
+            await event.reply(START_TEXT, parse_mode="html",
+                              buttons=[Button.inline("Example", b"example")])
+
+    @client.on(events.CallbackQuery(data=b"example"))
+    async def on_example(event):
+        dbg("EXAMPLE", "button pressed by", event.sender_id)
+        try:
+            await event.answer()
+            sender = await event.get_sender()
+            name, uid = name_from_entity(sender)
+            avatar = await download_avatar(client, sender)
+            buf = render_clip_card(name, avatar, SAMPLE_TEXT, build_sample_entities(), None, uid)
+            await client.send_file(event.chat_id, named_buf(buf.getvalue()), caption=CAPTION_TEXT,
+                                   formatting_entities=CAPTION_ENTITIES)
+            dbg("EXAMPLE", "sent")
+        except Exception as e:
+            dbg("EXAMPLE", f"EXCEPTION {type(e).__name__}: {e}")
+            traceback.print_exc()
+
+    @client.on(events.Raw(types=types.UpdateBotGuestChatQuery))
+    async def on_guest(update):
+        qid = update.query_id
+        dbg("GUEST", "======== UPDATE RECEIVED qid=", qid)
+        message = getattr(update, "message", None)
+        if message is None:
+            dbg("GUEST", "no .message on update")
+            return
+        dbg("GUEST", "text:", repr(getattr(message, "message", None)))
+        try:
+            msg, source, quote_text = await resolve_replied_message(client, update, message)
+            dbg("GUEST", f"RESOLVED via {source}; have_msg={msg is not None}")
+
+            if msg is not None:
+                if is_from_bot(msg):
+                    dbg("GUEST", "reply targets the bot itself -> ignored")
+                    return
+                fake = parse_fake(getattr(message, "message", "") or "",
+                                  getattr(message, "entities", None))
+                if fake:
+                    body, body_ents = fake
+                    name, avatar, uid = await extract_author(client, msg)
+                    buf = render_clip_card(name, avatar, body, body_ents, None, uid)
+                    await send_guest_photo(client, qid, buf.getvalue())
+                    dbg("GUEST", "DONE fake quote sent")
+                    return
+                name, avatar, text, ents, media, uid = await extract_from_tl_message(client, msg)
+                buf = render_clip_card(name, avatar, text, ents, media, uid)
+                await send_guest_photo(client, qid, buf.getvalue())
+                dbg("GUEST", "DONE photo sent")
+                return
+
+            if quote_text:
+                buf = render_clip_card("User", None, quote_text, None, None, 0)
+                await send_guest_photo(client, qid, buf.getvalue())
+                dbg("GUEST", "DONE quote fallback sent")
+                return
+
+            if source == "no_reply_header":
+                await send_guest_text(client, qid, NO_REPLY_TEXT, no_reply_entities())
+            else:
+                await send_guest_text(client, qid, "Could not fetch the replied message. Check console.")
+        except Exception as e:
+            dbg("GUEST", f"EXCEPTION {type(e).__name__}: {e}")
+            traceback.print_exc()
+            try:
+                await send_guest_text(client, qid, "Error, check bot console.")
+            except Exception as e2:
+                dbg("GUEST", "could not send error text:", e2)
+
+    @client.on(events.NewMessage(incoming=True, func=lambda e: not e.is_private))
+    async def on_group(event):
+        if event.out or not bot_self.username:
+            return
+        text = event.raw_text or ""
+        if f"@{bot_self.username}".lower() not in text.lower():
+            return
+        dbg("GROUP", f"chat={event.chat_id} text={text[:60]!r} is_reply={event.is_reply}")
+        if not event.is_reply:
+            await event.reply(NO_REPLY_TEXT, formatting_entities=no_reply_entities())
+            return
+        replied = await event.get_reply_message()
+        if not replied:
+            dbg("GROUP", "reply target not found")
+            return
+        if is_from_bot(replied):
+            dbg("GROUP", "reply targets the bot itself -> ignored")
+            return
+        try:
+            fake = parse_fake(event.message.message or "", event.message.entities)
+            if fake:
+                body, body_ents = fake
+                name, avatar, uid = await extract_author(client, replied)
+                buf = render_clip_card(name, avatar, body, body_ents, None, uid)
+            else:
+                name, avatar, msg_text, ents, media, uid = await extract_from_tl_message(client, replied)
+                buf = render_clip_card(name, avatar, msg_text, ents, media, uid)
+            await event.reply(file=named_buf(buf.getvalue()), caption=CAPTION_TEXT,
+                              formatting_entities=CAPTION_ENTITIES)
+            dbg("GROUP", "DONE")
+        except Exception as e:
+            dbg("GROUP", f"EXCEPTION {type(e).__name__}: {e}")
+            traceback.print_exc()
+
+    dbg("BOOT", "ready")
+    await client.run_until_disconnected()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
