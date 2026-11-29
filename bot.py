@@ -16,8 +16,7 @@ START_TEXT = (
     "<b>Fake quote:</b> reply to any user with:\n"
     "<code>@clipthatbot f\nYour text\nBottom line</code>\n"
     "The first line is the text, the second is the bottom line.\n\n"
-    "<i>Created by @r_FFR_r</i>",
-    "<b>Bot hosted at infrlo.com, and may go down.</b>"
+    "<i>Created by @r_FFR_r</i>"
 )
 
 CAPTION_TEXT = "Created using @clipthatbot"
@@ -32,7 +31,7 @@ NO_REPLY_TEXT = NO_REPLY_HEAD + NO_REPLY_TAIL
 
 DEBUG = True
 BOT_ID = None
-PENDING = {}  # chat_id -> forwarded Message waiting for a @username or ID
+PENDING = {}
 
 CANVAS_W = 1200
 PADDING = 50
@@ -583,6 +582,12 @@ async def send_guest_text(client, query_id, text, entities=None):
     await client(functions.messages.SetBotGuestChatResultRequest(query_id=query_id, result=result))
 
 
+async def reply_card(event, buf):
+    """Sends a card as a reply. Caption goes in `message`, formatting in `formatting_entities`."""
+    await event.reply(CAPTION_TEXT, file=named_buf(buf.getvalue()),
+                      formatting_entities=CAPTION_ENTITIES)
+
+
 def no_reply_entities():
     return [types.MessageEntityItalic(offset=utf16len(NO_REPLY_HEAD), length=utf16len(NO_REPLY_TAIL))]
 
@@ -641,7 +646,6 @@ async def resolve_user_ref(client, ref):
 
 
 async def clip_from(client, msg, author_ent):
-    """Builds the card for a message using a known author entity."""
     name, uid = name_from_entity(author_ent) if author_ent else ("Unknown", 0)
     avatar = await download_avatar(client, author_ent) if author_ent else None
     media = None
@@ -700,7 +704,6 @@ async def main():
         msg = event.message
         dbg("DM", f"from={chat} text={(msg.message or '')[:60]!r} fwd={msg.fwd_from is not None} pending={chat in PENDING}")
         try:
-            # Answer to a earlier "who sent this?" question
             if chat in PENDING:
                 ent = await resolve_user_ref(client, event.raw_text or "")
                 if ent is None:
@@ -708,12 +711,10 @@ async def main():
                     return
                 job = PENDING.pop(chat)
                 buf = await clip_from(client, job, ent)
-                await event.reply(file=named_buf(buf.getvalue()), caption=CAPTION_TEXT,
-                                  formatting_entities=CAPTION_ENTITIES)
+                await reply_card(event, buf)
                 dbg("DM", "DONE from pending")
                 return
 
-            # Forwarded message: find the original author
             if msg.fwd_from is not None:
                 ent = None
                 fid = msg.fwd_from.from_id
@@ -728,12 +729,10 @@ async def main():
                                       "Send me their @username or numeric ID. (/cancel to stop)")
                     return
                 buf = await clip_from(client, msg, ent)
-                await event.reply(file=named_buf(buf.getvalue()), caption=CAPTION_TEXT,
-                                  formatting_entities=CAPTION_ENTITIES)
+                await reply_card(event, buf)
                 dbg("DM", "DONE forwarded")
                 return
 
-            # Own text: the sender is the author. Fake quote format also works here.
             sender = await event.get_sender()
             fake = parse_fake(msg.message or "", msg.entities)
             if fake:
@@ -743,8 +742,7 @@ async def main():
                 buf = render_clip_card(name, avatar, body, body_ents, None, uid)
             else:
                 buf = await clip_from(client, msg, sender)
-            await event.reply(file=named_buf(buf.getvalue()), caption=CAPTION_TEXT,
-                              formatting_entities=CAPTION_ENTITIES)
+            await reply_card(event, buf)
             dbg("DM", "DONE own text")
         except Exception as e:
             dbg("DM", f"EXCEPTION {type(e).__name__}: {e}")
@@ -828,8 +826,7 @@ async def main():
             else:
                 name, avatar, msg_text, ents, media, uid = await extract_from_tl_message(client, replied)
                 buf = render_clip_card(name, avatar, msg_text, ents, media, uid)
-            await event.reply(file=named_buf(buf.getvalue()), caption=CAPTION_TEXT,
-                              formatting_entities=CAPTION_ENTITIES)
+            await reply_card(event, buf)
             dbg("GROUP", "DONE")
         except Exception as e:
             dbg("GROUP", f"EXCEPTION {type(e).__name__}: {e}")
