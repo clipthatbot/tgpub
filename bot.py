@@ -1,6 +1,10 @@
+#!/usr/bin/env python3
+# Clip That! bot. Guest mode, group replies, DM forwards, fake quotes,
+# example button, video first-frame, admin /post panel, user list stored in a channel.
+# Every step logs with [DBG ...]. Send the console output if something fails.
 import asyncio, io, os, uuid, traceback, sys, re, copy, time, json, urllib.request
 from PIL import Image, ImageDraw, ImageFont
-from telethon import TelegramClient, events, functions, types, Button
+from telethon import TelegramClient, events, functions, types, Button, errors
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -11,6 +15,7 @@ BOT_USERNAME = 'clipthatbot'
 ADMIN_ID = 6947430503
 DB_CHANNEL = -1003982140981
 DB_FILENAME = "db.json"
+DB_STATE_FILE = os.path.join(os.getcwd(), "db_state.txt")
 
 START_TEXT = (
     "<b>Clip That!</b> turns messages into photos.\n\n"
@@ -550,7 +555,7 @@ async def extract_author(client, m):
 
 
 async def get_media(client, m):
-    """Returns (PIL image, duration_seconds_or_None). Photos use the photo; videos use their thumbnail."""
+    """Returns (PIL image, duration_seconds_or_None). Photos use the photo; videos use their first frame."""
     media = getattr(m, "media", None)
     if isinstance(media, types.MessageMediaPhoto):
         try:
@@ -677,25 +682,39 @@ async def resolve_replied_message(client, update, message):
     return None, "unresolved", None
 
 
-# ---------- Channel database (db.json stored in DB_CHANNEL) ----------
+# ---------- Channel database (db.json in DB_CHANNEL) ----------
+# Bots cannot read channel history (GetHistoryRequest is forbidden), so the
+# message id of db.json is stored in a local file and fetched directly by id.
+def read_db_id():
+    try:
+        with open(DB_STATE_FILE) as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+
+def write_db_id(mid):
+    with open(DB_STATE_FILE, "w") as f:
+        f.write(str(mid))
+
+
 def is_db_msg(m):
     doc = getattr(m, "document", None)
     return bool(doc) and any(getattr(a, "file_name", None) == DB_FILENAME for a in doc.attributes)
 
 
 async def db_message(client):
-    if DB_STATE["msg_id"]:
-        try:
-            m = await client.get_messages(DB_CHANNEL, ids=DB_STATE["msg_id"])
-            if m and is_db_msg(m):
-                return m
-        except Exception as e:
-            dbg("DB", "get by id failed:", type(e).__name__, e)
-    async for m in client.iter_messages(DB_CHANNEL, limit=100):
-        if is_db_msg(m):
-            DB_STATE["msg_id"] = m.id
+    mid = DB_STATE["msg_id"] or read_db_id()
+    if not mid:
+        return None
+    try:
+        m = await client.get_messages(DB_CHANNEL, ids=mid)
+        if m and is_db_msg(m):
+            DB_STATE["msg_id"] = mid
             return m
-    DB_STATE["msg_id"] = None
+        dbg("DB", "stored db id no longer points at db.json", mid)
+    except Exception as e:
+        dbg("DB", "get by id failed:", type(e).__name__, e)
     return None
 
 
@@ -714,10 +733,11 @@ async def load_db(client):
 
 
 async def save_db(client, ids):
-    old = DB_STATE["msg_id"]
+    old = DB_STATE["msg_id"] or read_db_id()
     payload = json.dumps(sorted(set(ids))).encode()
     sent = await client.send_file(DB_CHANNEL, named_buf(payload, DB_FILENAME), force_document=True)
     DB_STATE["msg_id"] = sent.id
+    write_db_id(sent.id)
     dbg("DB", f"saved {len(set(ids))} users as msg {sent.id}")
     if old and old != sent.id:
         try:
@@ -768,12 +788,25 @@ async def resolve_user_ref(client, ref):
         return None
 
 
+async def author_and_card(client, msg, ent):
+    """Card for msg using a looked-up author entity (pending-username flow)."""
+    return await card_for_message(client, msg, ent)
+
+
 # ---------- Main ----------
 async def main():
     global BOT_ID
     dbg("BOOT", "python", sys.version.split()[0], "telethon", __import__("telethon").__version__)
     client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
-    await client.start(bot_token=BOT_TOKEN)
+
+    while True:
+        try:
+            await client.start(bot_token=BOT_TOKEN)
+            break
+        except errors.FloodWaitError as e:
+            dbg("BOOT", f"FloodWait on login, sleeping {e.seconds}s")
+            await asyncio.sleep(e.seconds + 5)
+
     bot_self = await client.get_me()
     BOT_ID = bot_self.id
     dbg("BOOT", f"online as @{bot_self.username} id={bot_self.id}")
@@ -905,7 +938,7 @@ async def main():
                     await event.reply("I couldn't find that user. Send a @username or numeric ID, or /cancel.")
                     return
                 job = PENDING.pop(chat)
-                buf = render_clip_card(*await author_and_card(client, job, ent))
+                buf = await author_and_card(client, job, ent)
                 await reply_card(event, buf)
                 dbg("DM", "DONE from pending")
                 return
@@ -1021,14 +1054,6 @@ async def main():
 
     dbg("BOOT", "ready")
     await client.run_until_disconnected()
-
-
-async def author_and_card(client, msg, ent):
-    """Helper used by the pending-username flow: card for msg using a looked-up author."""
-    name, uid = name_from_entity(ent)
-    avatar = await download_avatar(client, ent)
-    media, duration = await get_media(client, msg)
-    return name, avatar, msg.message or "", msg.entities or [], media, uid, duration
 
 
 if __name__ == "__main__":
