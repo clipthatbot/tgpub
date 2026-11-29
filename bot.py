@@ -11,6 +11,8 @@ BOT_USERNAME = 'clipthatbot'
 START_TEXT = (
     "<b>Clip That!</b> turns messages into photos.\n\n"
     "<b>Clip a message:</b> reply to the message with <code>@clipthatbot</code>.\n\n"
+    "<b>Direct messages:</b> forward a message to me, or type your own text. "
+    "If the sender hides their identity, I'll ask for their @username or ID.\n\n"
     "<b>Fake quote:</b> reply to any user with:\n"
     "<code>@clipthatbot f\nYour text\nBottom line</code>\n"
     "The first line is the text, the second is the bottom line.\n\n"
@@ -29,6 +31,7 @@ NO_REPLY_TEXT = NO_REPLY_HEAD + NO_REPLY_TAIL
 
 DEBUG = True
 BOT_ID = None
+PENDING = {}  # chat_id -> forwarded Message waiting for a @username or ID
 
 CANVAS_W = 1200
 PADDING = 50
@@ -56,23 +59,13 @@ FALLBACK_CACHE = os.path.join(os.getcwd(), "quotify_fallback_avatar.jpg")
 UA = {"User-Agent": "Mozilla/5.0"}
 
 ENT_STYLE = {
-    "MessageEntityBold": "b",
-    "MessageEntityItalic": "i",
-    "MessageEntityUnderline": "u",
-    "MessageEntityStrike": "s",
-    "MessageEntitySpoiler": "sp",
-    "MessageEntityCode": "code",
-    "MessageEntityPre": "pre",
-    "MessageEntityTextUrl": "link",
-    "MessageEntityUrl": "link",
-    "MessageEntityMention": "link",
-    "MessageEntityMentionName": "link",
-    "MessageEntityHashtag": "link",
-    "MessageEntityBotCommand": "link",
-    "MessageEntityEmail": "link",
-    "MessageEntityPhone": "link",
-    "MessageEntityFormattedDate": "link",
-    "MessageEntityBlockquote": "quote",
+    "MessageEntityBold": "b", "MessageEntityItalic": "i", "MessageEntityUnderline": "u",
+    "MessageEntityStrike": "s", "MessageEntitySpoiler": "sp", "MessageEntityCode": "code",
+    "MessageEntityPre": "pre", "MessageEntityTextUrl": "link", "MessageEntityUrl": "link",
+    "MessageEntityMention": "link", "MessageEntityMentionName": "link",
+    "MessageEntityHashtag": "link", "MessageEntityBotCommand": "link",
+    "MessageEntityEmail": "link", "MessageEntityPhone": "link",
+    "MessageEntityFormattedDate": "link", "MessageEntityBlockquote": "quote",
 }
 
 
@@ -630,6 +623,37 @@ async def resolve_replied_message(client, update, message):
     return None, "unresolved", None
 
 
+# ---------- DM clipping ----------
+async def resolve_user_ref(client, ref):
+    ref = (ref or "").strip()
+    if not ref:
+        return None
+    try:
+        if ref.lstrip("-").isdigit():
+            return await client.get_entity(int(ref))
+        if ref.startswith("@"):
+            ref = ref[1:]
+        return await client.get_entity(ref)
+    except Exception as e:
+        dbg("DM", f"resolve {ref!r} failed: {type(e).__name__}: {e}")
+        return None
+
+
+async def clip_from(client, msg, author_ent):
+    """Builds the card for a message using a known author entity."""
+    name, uid = name_from_entity(author_ent) if author_ent else ("Unknown", 0)
+    avatar = await download_avatar(client, author_ent) if author_ent else None
+    media = None
+    if isinstance(getattr(msg, "media", None), types.MessageMediaPhoto):
+        try:
+            mb = await client.download_media(msg, file=bytes)
+            if mb:
+                media = Image.open(io.BytesIO(mb)).convert("RGBA")
+        except Exception as e:
+            dbg("DM", "media download failed:", type(e).__name__, e)
+    return render_clip_card(name, avatar, msg.message or "", msg.entities or [], media, uid)
+
+
 # ---------- Main ----------
 async def main():
     global BOT_ID
@@ -640,12 +664,18 @@ async def main():
     BOT_ID = bot_self.id
     dbg("BOOT", f"online as @{bot_self.username} id={bot_self.id}")
 
-    @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
+    @client.on(events.NewMessage(incoming=True, pattern=r"^/start"))
     async def on_start(event):
-        dbg("DM", f"from={event.sender_id} text={event.raw_text!r}")
-        if (event.raw_text or "").startswith("/start"):
-            await event.reply(START_TEXT, parse_mode="html",
-                              buttons=[Button.inline("Example", b"example")])
+        if not event.is_private:
+            return
+        dbg("DM", f"/start from={event.sender_id}")
+        await event.reply(START_TEXT, parse_mode="html",
+                          buttons=[Button.inline("Example", b"example")])
+
+    @client.on(events.NewMessage(incoming=True, pattern=r"^/cancel"))
+    async def on_cancel(event):
+        if event.is_private and PENDING.pop(event.chat_id, None) is not None:
+            await event.reply("Cancelled.")
 
     @client.on(events.CallbackQuery(data=b"example"))
     async def on_example(event):
@@ -662,6 +692,63 @@ async def main():
         except Exception as e:
             dbg("EXAMPLE", f"EXCEPTION {type(e).__name__}: {e}")
             traceback.print_exc()
+
+    @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private and not (e.raw_text or "").startswith("/")))
+    async def on_dm(event):
+        chat = event.chat_id
+        msg = event.message
+        dbg("DM", f"from={chat} text={(msg.message or '')[:60]!r} fwd={msg.fwd_from is not None} pending={chat in PENDING}")
+        try:
+            # Answer to a earlier "who sent this?" question
+            if chat in PENDING:
+                ent = await resolve_user_ref(client, event.raw_text or "")
+                if ent is None:
+                    await event.reply("I couldn't find that user. Send a @username or numeric ID, or /cancel.")
+                    return
+                job = PENDING.pop(chat)
+                buf = await clip_from(client, job, ent)
+                await event.reply(file=named_buf(buf.getvalue()), caption=CAPTION_TEXT,
+                                  formatting_entities=CAPTION_ENTITIES)
+                dbg("DM", "DONE from pending")
+                return
+
+            # Forwarded message: find the original author
+            if msg.fwd_from is not None:
+                ent = None
+                fid = msg.fwd_from.from_id
+                if fid is not None:
+                    try:
+                        ent = await client.get_entity(fid)
+                    except Exception as e:
+                        dbg("DM", f"fwd author lookup failed: {type(e).__name__}: {e}")
+                if ent is None:
+                    PENDING[chat] = msg
+                    await event.reply("I can't see who sent this forwarded message. "
+                                      "Send me their @username or numeric ID. (/cancel to stop)")
+                    return
+                buf = await clip_from(client, msg, ent)
+                await event.reply(file=named_buf(buf.getvalue()), caption=CAPTION_TEXT,
+                                  formatting_entities=CAPTION_ENTITIES)
+                dbg("DM", "DONE forwarded")
+                return
+
+            # Own text: the sender is the author. Fake quote format also works here.
+            sender = await event.get_sender()
+            fake = parse_fake(msg.message or "", msg.entities)
+            if fake:
+                body, body_ents = fake
+                name, uid = name_from_entity(sender)
+                avatar = await download_avatar(client, sender)
+                buf = render_clip_card(name, avatar, body, body_ents, None, uid)
+            else:
+                buf = await clip_from(client, msg, sender)
+            await event.reply(file=named_buf(buf.getvalue()), caption=CAPTION_TEXT,
+                              formatting_entities=CAPTION_ENTITIES)
+            dbg("DM", "DONE own text")
+        except Exception as e:
+            dbg("DM", f"EXCEPTION {type(e).__name__}: {e}")
+            traceback.print_exc()
+            await event.reply("Something went wrong. Check the bot console.")
 
     @client.on(events.Raw(types=types.UpdateBotGuestChatQuery))
     async def on_guest(update):
