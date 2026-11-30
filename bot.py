@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Clip That! bot. Guest mode, group replies, DM forwards, fake quotes,
-# example button, video first-frame, admin /post panel, user list stored in a channel.
-# Every step logs with [DBG ...]. Send the console output if something fails.
+# Clip That! bot, infrlo build. Secrets come from environment variables.
+# Guest mode, group replies, DM forwards, fake quotes, example button,
+# video first-frame, admin /post panel, user list stored in a channel.
 import asyncio, io, os, uuid, traceback, sys, re, copy, time, json, urllib.request
 from PIL import Image, ImageDraw, ImageFont
 from telethon import TelegramClient, events, functions, types, Button, errors
@@ -10,7 +10,8 @@ API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 SESSION_NAME = os.environ.get("SESSION_NAME", "clipthat_bot")
-BOT_USERNAME = 'clipthatbot'
+EMOJI_FONT_ENV = os.environ.get("EMOJI_FONT", "")
+BOT_USERNAME = "clipthatbot"
 
 ADMIN_ID = 6947430503
 DB_CHANNEL = -1003982140981
@@ -65,8 +66,6 @@ SPOIL_BG = (120, 120, 120, 51)
 FALLBACK_AVATAR_USERNAME = "NekogramAPKs"
 PROFILE_COLORS = [(255, 81, 106), (255, 136, 94), (142, 133, 238),
                   (83, 237, 151), (40, 201, 183), (84, 156, 252), (255, 124, 168)]
-FONT_URL = "https://github.com/source-foundry/Hack/raw/master/build/ttf/Hack-Bold.ttf"
-FONT_CACHE = os.path.join(os.getcwd(), "quotify_hack_bold.ttf")
 FALLBACK_CACHE = os.path.join(os.getcwd(), "quotify_fallback_avatar.jpg")
 UA = {"User-Agent": "Mozilla/5.0"}
 
@@ -96,38 +95,393 @@ def named_buf(data, name="clip.jpg"):
     return b
 
 
-# ---------- Font ----------
-def ensure_font():
-    if os.path.exists(FONT_CACHE) and os.path.getsize(FONT_CACHE) > 1000:
-        dbg("FONT", "cached", FONT_CACHE)
-        return FONT_CACHE
-    try:
-        data = urllib.request.urlopen(FONT_URL, timeout=20).read()
-        if len(data) > 1000 and data[:4] in (b"\x00\x01\x00\x00", b"OTTO", b"ttcf"):
-            with open(FONT_CACHE, "wb") as f:
-                f.write(data)
-            dbg("FONT", "downloaded", len(data), "bytes")
-            return FONT_CACHE
-        dbg("FONT", "download was not a font file")
-    except Exception as e:
-        dbg("FONT", "download failed:", type(e).__name__, e)
-    for c in ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-              "C:\\Windows\\Fonts\\arialbd.ttf"]:
-        if os.path.exists(c):
-            dbg("FONT", "using system font", c)
-            return c
-    dbg("FONT", "NO FONT. Text will be tiny.")
+# ---------- Fonts ----------
+# main  : Hack Bold (same as Quotify+)
+# math  : Noto Sans Math, for 𝚂𝚗𝚘𝚠𝚢-style letters
+# fb    : DejaVu Sans, other symbols
+# emoji : Noto Color Emoji, found locally (see EMOJI_FONT)
+# cjk   : Noto Sans CJK, optional and large
+# Any font that fails to download can be copied into ./fonts/ with the same name.
+FONT_DIR = os.path.join(os.getcwd(), "fonts")
+os.makedirs(FONT_DIR, exist_ok=True)
+FONT_MAGIC = (b"\x00\x01\x00\x00", b"OTTO", b"ttcf", b"true")
+
+FONT_SPECS = {
+    "main": ("Hack-Bold.ttf", [
+        "https://cdn.jsdelivr.net/gh/source-foundry/Hack@master/build/ttf/Hack-Bold.ttf",
+        "https://github.com/source-foundry/Hack/raw/master/build/ttf/Hack-Bold.ttf",
+    ], ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]),
+    "math": ("NotoSansMath-Regular.ttf", [
+        "https://cdn.jsdelivr.net/gh/notofonts/notofonts.github.io@main/fonts/NotoSansMath/hinted/ttf/NotoSansMath-Regular.ttf",
+    ], ["/usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf"]),
+    "fb": ("DejaVuSans.ttf", [
+        "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans.ttf",
+        "https://github.com/dejavu-fonts/dejavu-fonts/raw/master/ttf/DejaVuSans.ttf",
+    ], ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]),
+    "cjk": ("NotoSansCJK-Regular.ttc", [
+        "https://cdn.jsdelivr.net/gh/notofonts/noto-cjk@main/Sans/OTC/NotoSansCJK-Regular.ttc",
+    ], ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"]),
+}
+
+EMOJI_SYSTEM_PATHS = [
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    "/system/fonts/NotoColorEmoji.ttf",
+]
+
+
+def resolve_font(key):
+    name, urls, sys_paths = FONT_SPECS[key]
+    local = os.path.join(FONT_DIR, name)
+    if os.path.exists(local) and os.path.getsize(local) > 1000:
+        dbg("FONT", key, "cached", local)
+        return local
+    for url in urls:
+        try:
+            data = urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120).read()
+            if len(data) > 1000 and data[:4] in FONT_MAGIC:
+                with open(local, "wb") as f:
+                    f.write(data)
+                dbg("FONT", key, "downloaded", len(data), "bytes")
+                return local
+            dbg("FONT", key, "not a font file from", url)
+        except Exception as e:
+            dbg("FONT", key, "failed:", type(e).__name__, e)
+    for p in sys_paths:
+        if os.path.exists(p):
+            dbg("FONT", key, "using system font", p)
+            return p
+    dbg("FONT", key, f"MISSING. Put the file at {local}")
     return None
 
 
-FONT_PATH = ensure_font()
+def resolve_emoji_font():
+    candidates = []
+    if EMOJI_FONT_ENV:
+        candidates.append(EMOJI_FONT_ENV)
+    candidates.append(os.path.join(FONT_DIR, "NotoColorEmoji.ttf"))
+    candidates += EMOJI_SYSTEM_PATHS
+    for p in candidates:
+        if os.path.exists(p) and os.path.getsize(p) > 1000:
+            dbg("FONT", "emoji using", p)
+            return p
+    dbg("FONT", "emoji MISSING. Set EMOJI_FONT or upload NotoColorEmoji.ttf to ./fonts/")
+    return None
 
 
-def load_font(size):
+FONT_PATHS = {k: resolve_font(k) for k in FONT_SPECS}
+FONT_PATHS["emoji"] = resolve_emoji_font()
+
+EMOJI_FONT_NATIVE = None
+if FONT_PATHS.get("emoji"):
     try:
-        return ImageFont.truetype(FONT_PATH, size) if FONT_PATH else ImageFont.load_default(size=size)
+        EMOJI_FONT_NATIVE = ImageFont.truetype(FONT_PATHS["emoji"], 109)
+    except Exception as e:
+        dbg("FONT", "emoji font could not load:", type(e).__name__, e)
+
+_FONT_CACHE = {}
+
+
+def get_font(kind, size):
+    key = (kind, size)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    path = FONT_PATHS.get(kind)
+    if not path:
+        path = FONT_PATHS.get("fb") if kind in ("math", "cjk") else FONT_PATHS.get("main")
+    if not path:
+        path = FONT_PATHS.get("main") or FONT_PATHS.get("fb")
+    try:
+        f = ImageFont.truetype(path, size) if path else ImageFont.load_default(size=size)
     except Exception:
-        return ImageFont.load_default()
+        f = ImageFont.load_default()
+    _FONT_CACHE[key] = f
+    return f
+
+
+def char_kind(ch):
+    o = ord(ch)
+    if 0x1D400 <= o <= 0x1D7FF:
+        return "math"
+    if o < 0x0500 or 0x2000 <= o <= 0x206F or o == 0x20AC:
+        return "main"
+    if 0x2E80 <= o <= 0x9FFF or 0xAC00 <= o <= 0xD7AF or 0x3000 <= o <= 0x30FF or 0xFF00 <= o <= 0xFFEF:
+        return "cjk"
+    return "fb"
+
+
+# ---------- Emoji ----------
+EMOJI_RE = re.compile(
+    r"[\U0001F1E6-\U0001F1FF]{2}"
+    r"|[0-9#*]\uFE0F?\u20E3"
+    r"|(?:(?:[\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF\u2934\u2935\u3030\u303D\u3297\u3299\u203C\u2049\u24C2\u25AA-\u25FE]"
+    r"|[\U0001F000-\U0001FAFF])"
+    r"[\uFE0F\U0001F3FB-\U0001F3FF]*"
+    r"(?:\u200D(?:[\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF]|[\U0001F000-\U0001FAFF])[\uFE0F\U0001F3FB-\U0001F3FF]*)*)"
+)
+EMOJI_CACHE = {}
+
+
+def emoji_h(size):
+    return max(1, int(size * 1.15))
+
+
+def emoji_image(text, h):
+    key = (text, h)
+    if key in EMOJI_CACHE:
+        return EMOJI_CACHE[key]
+    img = None
+    if EMOJI_FONT_NATIVE is not None:
+        try:
+            base = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+            ImageDraw.Draw(base).text((40, 40), text, font=EMOJI_FONT_NATIVE, embedded_color=True)
+            box = base.getbbox()
+            if box:
+                crop = base.crop(box)
+                nw = max(1, int(crop.width * h / crop.height))
+                img = crop.resize((nw, h), Image.LANCZOS)
+        except Exception as e:
+            dbg("EMOJI", f"render {text!r} failed: {type(e).__name__}: {e}")
+    EMOJI_CACHE[key] = img
+    return img
+
+
+def emoji_adv(text, size):
+    img = emoji_image(text, emoji_h(size))
+    if img is not None:
+        return img.width + 2
+    return get_font("fb", size).getlength(text)
+
+
+# ---------- Telegram formatting ----------
+def styled_chars(text, entities):
+    n = utf16len(text)
+    flags = [set() for _ in range(n + 1)]
+    for e in entities or []:
+        kind = ENT_STYLE.get(type(e).__name__)
+        if not kind:
+            continue
+        for i in range(e.offset, min(e.offset + e.length, n)):
+            flags[i].add(kind)
+            if kind == "pre":
+                flags[i].add("code")
+    out, pos = [], 0
+    for ch in text:
+        out.append((ch, set(flags[pos]) if pos < n else set()))
+        pos += 2 if ord(ch) > 0xFFFF else 1
+    return out
+
+
+def units_of(par):
+    s = "".join(c for c, _ in par)
+    emo = {m.start(): m.end() for m in EMOJI_RE.finditer(s)}
+    units = []
+    i = 0
+    while i < len(s):
+        if i in emo:
+            e = emo[i]
+            fl = set().union(*[par[k][1] for k in range(i, e)])
+            units.append({"t": s[i:e], "f": fl, "k": "emoji"})
+            i = e
+        else:
+            units.append({"t": s[i], "f": set(par[i][1]), "k": char_kind(s[i])})
+            i += 1
+    return units
+
+
+def make_paragraphs(text, entities):
+    paras, par = [], []
+    for ch, fl in styled_chars(text or "", entities):
+        if ch == "\n":
+            paras.append(units_of(par))
+            par = []
+        else:
+            par.append((ch, fl))
+    paras.append(units_of(par))
+    return paras
+
+
+def unit_width(u, size):
+    if u["k"] == "emoji":
+        return emoji_adv(u["t"], size)
+    kind = u["k"] if u["k"] in ("main", "math", "fb", "cjk") else "fb"
+    w = get_font(kind, size).getlength(u["t"])
+    if "b" in u["f"]:
+        w += 1
+    return w
+
+
+def units_width(units, size):
+    return sum(unit_width(u, size) for u in units)
+
+
+def wrap_units(units, size, width):
+    if not units:
+        return [[]]
+    tokens, cur = [], []
+    for u in units:
+        if u["t"] == " ":
+            if cur:
+                tokens.append(cur)
+                cur = []
+            tokens.append([u])
+        else:
+            cur.append(u)
+    if cur:
+        tokens.append(cur)
+
+    lines, line, lw = [], [], 0
+    for tok in tokens:
+        is_space = tok[0]["t"] == " "
+        tw = units_width(tok, size)
+        if not is_space and tw > width:
+            for u in tok:
+                w = unit_width(u, size)
+                if line and lw + w > width:
+                    lines.append(line)
+                    line, lw = [], 0
+                line.append(u)
+                lw += w
+            continue
+        if line and lw + tw > width:
+            lines.append(line)
+            line, lw = [], 0
+            if is_space:
+                continue
+        if is_space and not line:
+            continue
+        line = line + tok
+        lw += tw
+    if line or not lines:
+        lines.append(line)
+    for l in lines:
+        while l and l[-1]["t"] == " ":
+            l.pop()
+    return lines
+
+
+def layout_message(text, entities, size, max_w, line_h):
+    lines = []
+    for par in make_paragraphs(text, entities):
+        block = None
+        for u in par:
+            if "quote" in u["f"]:
+                block = "quote"
+                break
+            if "pre" in u["f"]:
+                block = "pre"
+                break
+        pad = int(line_h * 0.8)
+        w = max_w - (pad if block else 0)
+        for seg in wrap_units(par, size, w):
+            lines.append((seg, block))
+    return lines
+
+
+def line_height(font):
+    d = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    bb = d.textbbox((0, 0), "My", font=font)
+    return bb[3] - bb[1]
+
+
+def line_metric(size):
+    return max(line_height(get_font("main", size)), emoji_h(size))
+
+
+def block_height(lines, line_h):
+    n = len(lines)
+    return n * line_h + max(0, n - 1) * LINE_SPACING
+
+
+def fill_box(canvas, x0, y0, x1, y1, rgba):
+    x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
+    if x1 <= x0 or y1 <= y0:
+        return
+    canvas.alpha_composite(Image.new("RGBA", (x1 - x0, y1 - y0), rgba), dest=(x0, y0))
+
+
+def draw_italic(canvas, x, y, text, font, color, line_h):
+    w = int(font.getlength(text)) + 12
+    h = int(line_h) + 12
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    ImageDraw.Draw(layer).text((6, 6), text, font=font, fill=color)
+    sk = 0.2
+    layer = layer.transform((w, h), Image.AFFINE, (1, sk, -sk * h / 2, 0, 1, 0), resample=Image.BICUBIC)
+    canvas.alpha_composite(layer, dest=(max(0, int(x) - 6), max(0, int(y) - 6)))
+
+
+def draw_units(canvas, x, y, units, size, line_h, base):
+    cx = x
+    for u in units:
+        t, fl, k = u["t"], u["f"], u["k"]
+        if k == "emoji":
+            img = emoji_image(t, emoji_h(size))
+            if img is not None:
+                canvas.alpha_composite(img, dest=(int(cx), int(y + (line_h - img.height) // 2)))
+                if "sp" in fl:
+                    fill_box(canvas, cx, y, cx + img.width + 2, y + line_h, SPOIL_BG)
+                cx += img.width + 2
+                continue
+            k = "fb"
+        f = get_font(k, size)
+        w = f.getlength(t)
+        if "link" in fl:
+            color = LINK_COLOR
+        elif "pre" in fl:
+            color = PRE_COLOR
+        elif "code" in fl:
+            color = CODE_COLOR
+        else:
+            color = base
+        if "i" in fl:
+            draw_italic(canvas, cx, y, t, f, color, line_h)
+        else:
+            d = ImageDraw.Draw(canvas, "RGBA")
+            d.text((cx, y), t, font=f, fill=color)
+            if "b" in fl:
+                d.text((cx + 1, y), t, font=f, fill=color)
+        if "sp" in fl:
+            fill_box(canvas, cx, y, cx + w, y + line_h, SPOIL_BG)
+        d = ImageDraw.Draw(canvas, "RGBA")
+        if "s" in fl:
+            yy = y + line_h * 0.55
+            d.line((cx, yy, cx + w, yy), fill=color, width=3)
+        if "u" in fl:
+            yy = y + line_h + 2
+            d.line((cx, yy, cx + w, yy), fill=color, width=3)
+        cx += w + (1 if "b" in fl else 0)
+
+
+def draw_message(canvas, x, y, lines, size, line_h, base):
+    pad = int(line_h * 0.8)
+    n = len(lines)
+    step = line_h + LINE_SPACING
+    i = 0
+    while i < n:
+        kind = lines[i][1]
+        j = i
+        while j < n and lines[j][1] == kind:
+            j += 1
+        if kind:
+            top = y + i * step - 6
+            bot = y + (j - 1) * step + line_h + 6
+            maxw = max(units_width(lines[k][0], size) for k in range(i, j))
+            right = x + pad + maxw + pad // 2
+            if kind == "quote":
+                sw = max(4, int(QUOTE_FONT_SIZE * 0.15))
+                fill_box(canvas, x, top, x + sw, bot, QUOTE_STRIPE)
+                fill_box(canvas, x + sw, top, right, bot, QUOTE_BG)
+            else:
+                fill_box(canvas, x, top, right, bot, PRE_BG)
+        i = j
+    for idx, (units, kind) in enumerate(lines):
+        lx = x + (pad if kind else 0)
+        draw_units(canvas, lx, y + idx * step, units, size, line_h, base)
+    return block_height(lines, line_h)
+
+
+def author_color(uid):
+    return PROFILE_COLORS[abs(uid) % 7] if uid else (180, 180, 180)
 
 
 # ---------- Fallback avatar ----------
@@ -202,193 +556,6 @@ def parse_fake(text, entities):
     return body, ents
 
 
-# ---------- Telegram formatting ----------
-def styled_chars(text, entities):
-    n = utf16len(text)
-    flags = [set() for _ in range(n + 1)]
-    for e in entities or []:
-        kind = ENT_STYLE.get(type(e).__name__)
-        if not kind:
-            continue
-        for i in range(e.offset, min(e.offset + e.length, n)):
-            flags[i].add(kind)
-            if kind == "pre":
-                flags[i].add("code")
-    out, pos = [], 0
-    for ch in text:
-        out.append((ch, set(flags[pos]) if pos < n else set()))
-        pos += 2 if ord(ch) > 0xFFFF else 1
-    return out
-
-
-def wrap_chars(par, font, width):
-    if not par:
-        return [[]]
-    tokens = []
-    for ch, fl in par:
-        if ch == " ":
-            tokens.append([(ch, fl)])
-        elif tokens and tokens[-1][0][0] != " ":
-            tokens[-1].append((ch, fl))
-        else:
-            tokens.append([(ch, fl)])
-
-    def tw(tok):
-        return font.getlength("".join(c for c, _ in tok))
-
-    out, cur, cw = [], [], 0
-    for tok in tokens:
-        t = tw(tok)
-        if t > width and tok[0][0] != " ":
-            for item in tok:
-                c = font.getlength(item[0])
-                if cw + c > width and cur:
-                    out.append(cur)
-                    cur, cw = [], 0
-                cur.append(item)
-                cw += c
-            continue
-        if cw + t > width and cur:
-            out.append(cur)
-            cur, cw = [], 0
-            if tok[0][0] == " ":
-                continue
-        if tok[0][0] == " " and not cur:
-            continue
-        cur += tok
-        cw += t
-    if cur or not out:
-        out.append(cur)
-    cleaned = []
-    for line in out:
-        line = list(line)
-        while line and line[-1][0] == " ":
-            line.pop()
-        cleaned.append(line)
-    return cleaned
-
-
-def layout_message(text, entities, font, max_w, line_h):
-    paras = [[]]
-    for ch, fl in styled_chars(text, entities):
-        if ch == "\n":
-            paras.append([])
-        else:
-            paras[-1].append((ch, fl))
-    pad = int(line_h * 0.8)
-    lines = []
-    for par in paras:
-        block = None
-        for _, fl in par:
-            if "quote" in fl:
-                block = "quote"
-                break
-            if "pre" in fl:
-                block = "pre"
-                break
-        w = max_w - (pad if block else 0)
-        for seg in wrap_chars(par, font, w):
-            lines.append((seg, block))
-    return lines
-
-
-def line_height(font):
-    d = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    bb = d.textbbox((0, 0), "My", font=font)
-    return bb[3] - bb[1]
-
-
-def block_height(lines, line_h):
-    n = len(lines)
-    return n * line_h + max(0, n - 1) * LINE_SPACING
-
-
-def fill_box(canvas, x0, y0, x1, y1, rgba):
-    x0, y0, x1, y1 = int(x0), int(y0), int(x1), int(y1)
-    if x1 <= x0 or y1 <= y0:
-        return
-    canvas.alpha_composite(Image.new("RGBA", (x1 - x0, y1 - y0), rgba), dest=(x0, y0))
-
-
-def draw_italic(canvas, x, y, text, font, color, line_h):
-    w = int(font.getlength(text)) + 12
-    h = int(line_h) + 12
-    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    ImageDraw.Draw(layer).text((6, 6), text, font=font, fill=color)
-    sk = 0.2
-    layer = layer.transform((w, h), Image.AFFINE, (1, sk, -sk * h / 2, 0, 1, 0), resample=Image.BICUBIC)
-    canvas.alpha_composite(layer, dest=(max(0, int(x) - 6), max(0, int(y) - 6)))
-
-
-def draw_line(canvas, x, y, chars, font, line_h, base):
-    runs = []
-    for ch, fl in chars:
-        if runs and runs[-1][1] == fl:
-            runs[-1][0] += ch
-        else:
-            runs.append([ch, fl])
-    cx = x
-    for text, fl in runs:
-        w = font.getlength(text)
-        if "link" in fl:
-            color = LINK_COLOR
-        elif "pre" in fl:
-            color = PRE_COLOR
-        elif "code" in fl:
-            color = CODE_COLOR
-        else:
-            color = base
-        if "i" in fl:
-            draw_italic(canvas, cx, y, text, font, color, line_h)
-        else:
-            d = ImageDraw.Draw(canvas, "RGBA")
-            d.text((cx, y), text, font=font, fill=color)
-            if "b" in fl:
-                d.text((cx + 1, y), text, font=font, fill=color)
-        if "sp" in fl:
-            fill_box(canvas, cx, y, cx + w, y + line_h, SPOIL_BG)
-        d = ImageDraw.Draw(canvas, "RGBA")
-        if "s" in fl:
-            yy = y + line_h * 0.55
-            d.line((cx, yy, cx + w, yy), fill=color, width=3)
-        if "u" in fl:
-            yy = y + line_h + 2
-            d.line((cx, yy, cx + w, yy), fill=color, width=3)
-        cx += w
-
-
-def draw_message(canvas, x, y, lines, font, line_h, base):
-    pad = int(line_h * 0.8)
-    n = len(lines)
-    step = line_h + LINE_SPACING
-    i = 0
-    while i < n:
-        kind = lines[i][1]
-        j = i
-        while j < n and lines[j][1] == kind:
-            j += 1
-        if kind:
-            top = y + i * step - 6
-            bot = y + (j - 1) * step + line_h + 6
-            maxw = max(font.getlength("".join(c for c, _ in lines[k][0])) for k in range(i, j))
-            right = x + pad + maxw + pad // 2
-            if kind == "quote":
-                sw = max(4, int(QUOTE_FONT_SIZE * 0.15))
-                fill_box(canvas, x, top, x + sw, bot, QUOTE_STRIPE)
-                fill_box(canvas, x + sw, top, right, bot, QUOTE_BG)
-            else:
-                fill_box(canvas, x, top, right, bot, PRE_BG)
-        i = j
-    for idx, (chars, kind) in enumerate(lines):
-        lx = x + (pad if kind else 0)
-        draw_line(canvas, lx, y + idx * step, chars, font, line_h, base)
-    return block_height(lines, line_h)
-
-
-def author_color(uid):
-    return PROFILE_COLORS[abs(uid) % 7] if uid else (180, 180, 180)
-
-
 # ---------- Card ----------
 def crop_center(img, w, h):
     sw, sh = img.size
@@ -418,7 +585,7 @@ def make_avatar(src_img, name, uid):
         base = PROFILE_COLORS[abs(uid) % 7] + (255,)
         img = Image.new("RGBA", (AVATAR_SIZE, AVATAR_SIZE), base)
         d = ImageDraw.Draw(img)
-        font = load_font(int(AVATAR_SIZE * 0.4))
+        font = get_font("main", int(AVATAR_SIZE * 0.4))
         letter = (name.strip()[:1] or "?").upper()
         bb = d.textbbox((0, 0), letter, font=font)
         w, h = bb[2] - bb[0], bb[3] - bb[1]
@@ -439,21 +606,19 @@ def render_clip_card(name, avatar_img, text, entities, media_img, uid=0, duratio
                   f"avatar={avatar_img is not None} media={media_img is not None} duration={duration}")
     avatar_src = avatar_img if avatar_img is not None else FALLBACK_AVATAR
 
-    qfont = load_font(QUOTE_FONT_SIZE)
-    afont = load_font(AUTHOR_FONT_SIZE)
-    qlh = line_height(qfont)
-    alh = line_height(afont)
+    qlh = line_metric(QUOTE_FONT_SIZE)
+    alh = line_metric(AUTHOR_FONT_SIZE)
     text_max = CANVAS_W - PADDING * 2 - (AVATAR_SIZE + PADDING)
 
     if text:
-        body = layout_message(text, entities, qfont, text_max, qlh)
+        body = layout_message(text, entities, QUOTE_FONT_SIZE, text_max, qlh)
     elif media_img is None:
-        body = layout_message("(no text)", None, qfont, text_max, qlh)
+        body = layout_message("(no text)", None, QUOTE_FONT_SIZE, text_max, qlh)
     else:
         body = []
     body_h = block_height(body, qlh)
 
-    author = layout_message(AUTHOR_PREFIX + name, None, afont, text_max, alh)
+    author = layout_message(AUTHOR_PREFIX + name, None, AUTHOR_FONT_SIZE, text_max, alh)
     author_h = block_height(author, alh)
 
     att, att_h = None, 0
@@ -470,7 +635,7 @@ def render_clip_card(name, avatar_img, text, entities, media_img, uid=0, duratio
         att.putalpha(m)
         if duration is not None:
             label = fmt_duration(duration)
-            bf = load_font(28)
+            bf = get_font("main", 28)
             bw = int(bf.getlength(label)) + 24
             bh = 44
             x1 = att_w - 14
@@ -499,9 +664,9 @@ def render_clip_card(name, avatar_img, text, entities, media_img, uid=0, duratio
         canvas.alpha_composite(att, dest=(text_x, cy))
         cy += att_h + 15
     if body:
-        draw_message(canvas, text_x, cy, body, qfont, qlh, TEXT_COLOR)
+        draw_message(canvas, text_x, cy, body, QUOTE_FONT_SIZE, qlh, TEXT_COLOR)
         cy += body_h + 4
-    draw_message(canvas, text_x, cy, author, afont, alh, author_color(uid))
+    draw_message(canvas, text_x, cy, author, AUTHOR_FONT_SIZE, alh, author_color(uid))
 
     out = canvas.convert("RGB")
     if out.height > 2000:
@@ -555,7 +720,6 @@ async def extract_author(client, m):
 
 
 async def get_media(client, m):
-    """Returns (PIL image, duration_seconds_or_None). Photos use the photo; videos use their first frame."""
     media = getattr(m, "media", None)
     if isinstance(media, types.MessageMediaPhoto):
         try:
@@ -683,8 +847,7 @@ async def resolve_replied_message(client, update, message):
 
 
 # ---------- Channel database (db.json in DB_CHANNEL) ----------
-# Bots cannot read channel history (GetHistoryRequest is forbidden), so the
-# message id of db.json is stored in a local file and fetched directly by id.
+# Bots cannot read channel history, so the db.json message id is kept in a local file.
 def read_db_id():
     try:
         with open(DB_STATE_FILE) as f:
@@ -786,11 +949,6 @@ async def resolve_user_ref(client, ref):
     except Exception as e:
         dbg("DM", f"resolve {ref!r} failed: {type(e).__name__}: {e}")
         return None
-
-
-async def author_and_card(client, msg, ent):
-    """Card for msg using a looked-up author entity (pending-username flow)."""
-    return await card_for_message(client, msg, ent)
 
 
 # ---------- Main ----------
@@ -938,7 +1096,7 @@ async def main():
                     await event.reply("I couldn't find that user. Send a @username or numeric ID, or /cancel.")
                     return
                 job = PENDING.pop(chat)
-                buf = await author_and_card(client, job, ent)
+                buf = await card_for_message(client, job, ent)
                 await reply_card(event, buf)
                 dbg("DM", "DONE from pending")
                 return
